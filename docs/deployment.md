@@ -40,8 +40,9 @@ App available at: `http://localhost:8000`
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `OPENROUTER_API_KEY` | **Yes** | — | OpenRouter API key |
-| `OPENROUTER_MODEL` | No | `anthropic/claude-3-haiku` | Model slug to use |
+| `OPENROUTER_API_KEY` | **Yes** | — | OpenRouter API key (free account sufficient) |
+| `OPENROUTER_PRIMARY_MODEL` | No | `openrouter/free` | First model tried; `openrouter/free` routes only to free-tier models |
+| `OPENROUTER_FALLBACK_MODELS` | No | 3 free models | Comma-separated list tried in order after primary fails |
 | `OPENROUTER_BASE_URL` | No | `https://openrouter.ai/api/v1` | Override base URL |
 | `APP_ENV` | No | `development` | `development` or `production` |
 | `LOG_LEVEL` | No | `INFO` | Log verbosity |
@@ -94,9 +95,11 @@ Key production settings:
 
 | Endpoint | Purpose | Check Type |
 |---|---|---|
-| `GET /health` | Liveness — is the process running? | No external checks |
-| `GET /ready` | Readiness — is it configured correctly? | Validates settings |
+| `GET /api/v1/health` | Liveness — is the process running? | No external checks |
+| `GET /api/v1/ready` | Readiness — is it configured correctly? | Validates settings |
+| `GET /api/v1/ai/health` | AI config check — are models configured? | No API call |
+| `GET /api/v1/ai/verify` | AI connectivity — can we reach OpenRouter? | Makes a real 1-token API call |
 
 Configure your load balancer or orchestrator to:
-- Route traffic only when `/ready` returns 200
-- Restart the container if `/health` fails repeatedly
+- Route traffic only when `/api/v1/ready` returns 200
+- Restart the container if `/api/v1/health` fails repeatedly

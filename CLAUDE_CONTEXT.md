@@ -40,7 +40,12 @@ youtube-learning-assistant/
 │   │           └── analyze.py         # POST /api/v1/analyze
 │   ├── core/
 │   │   ├── __init__.py
-│   │   ├── ai_client.py               # Async OpenRouter API client (httpx)
+│   │   ├── ai_client.py               # OpenRouter httpx client (used by OpenRouterProvider)
+│   │   ├── providers/                 # Provider abstraction layer
+│   │   │   ├── base.py                # AIProvider ABC + ChatMessage + response models
+│   │   │   ├── gemini_provider.py     # GeminiProvider (google-genai, default)
+│   │   │   ├── openrouter_provider.py # OpenRouterProvider (wraps ai_client.py)
+│   │   │   └── factory.py             # create_provider(settings) → AIProvider
 │   │   ├── transcript.py              # YouTube transcript extraction + chunking
 │   │   └── pipeline.py               # Orchestrates all services sequentially
 │   ├── services/
@@ -122,7 +127,8 @@ Request
   │  Each service receives the transcript and calls the AI client
   ▼
 [Core / Infrastructure]      app/core/
-     ai_client.py  — OpenRouter HTTP client
+     providers/    — AIProvider ABC + GeminiProvider + OpenRouterProvider + factory
+     ai_client.py  — OpenRouter httpx implementation (used by OpenRouterProvider)
      transcript.py — YouTube transcript extraction
 ```
 
@@ -260,13 +266,28 @@ dev = [...]                    # dev tools: ruff, mypy, pytest, etc.
 
 | Variable | Required | Description |
 |---|---|---|
-| `OPENROUTER_API_KEY` | Yes | OpenRouter API key |
-| `OPENROUTER_MODEL` | No | Default model slug (e.g. `anthropic/claude-3-haiku`) |
+| `AI_PROVIDER` | No | `gemini` (default) or `openrouter` |
+| `GEMINI_API_KEY` | If `AI_PROVIDER=gemini` | Google AI Studio API key |
+| `GEMINI_MODEL` | No | Model slug (default: `gemini-2.5-flash`) |
+| `OPENROUTER_API_KEY` | If `AI_PROVIDER=openrouter` | OpenRouter API key |
+| `OPENROUTER_PRIMARY_MODEL` | No | First model tried (default: `openrouter/free`) |
+| `OPENROUTER_FALLBACK_MODELS` | No | Comma-separated fallbacks (default: 3 free models) |
 | `OPENROUTER_BASE_URL` | No | Override base URL (default: `https://openrouter.ai/api/v1`) |
 | `APP_ENV` | No | `development` or `production` (default: `development`) |
 | `LOG_LEVEL` | No | `DEBUG`, `INFO`, `WARNING`, `ERROR` (default: `INFO`) |
 | `MAX_TRANSCRIPT_CHARS` | No | Safety cap for transcript length (default: `50000`) |
-| `REQUEST_TIMEOUT_SECONDS` | No | OpenRouter HTTP timeout (default: `60`) |
+| `REQUEST_TIMEOUT_SECONDS` | No | HTTP timeout for AI calls (default: `60`) |
+
+### Default Provider: Gemini
+
+Gemini is the default (`AI_PROVIDER=gemini`) because it has a free tier requiring no
+billing setup.  Get a key at [aistudio.google.com](https://aistudio.google.com) and set
+`GEMINI_API_KEY` — no other configuration needed.
+
+### OpenRouter as Optional Provider
+
+Set `AI_PROVIDER=openrouter` and `OPENROUTER_API_KEY` to use the multi-model cascade.
+`openrouter/free` routes only to `:free`-tagged models (no credits required).
 
 ---
 
@@ -342,7 +363,12 @@ Registered in `app/main.py`:
 
 ### Retry Policy
 
-- `AIRateLimitError` → exponential backoff, max 3 retries, implemented in `ai_client.py`
+- **Provider abstraction** (`app/core/providers/`): all services call `AIProvider.generate_completion()`.
+  The factory selects `GeminiProvider` (default) or `OpenRouterProvider` based on `AI_PROVIDER`.
+- **OpenRouter cascade** (OpenRouterProvider only): on any retryable error (timeout,
+  connection error, 429, 500/502/503/504, provider error), `_execute_with_cascade()` advances
+  to the next model in `[primary, *fallbacks]`.  Non-retryable errors (401, 403, 400, bad
+  request) raise immediately — no further models are tried.
 - `TranscriptError` subtypes → no retry (user must fix the URL)
 - All other errors → fail fast, surface to user
 
@@ -355,14 +381,15 @@ Registered in `app/main.py`:
 - Required headers: `HTTP-Referer` (set to app URL), `X-Title` (set to app name)
 - All requests use `response_format: { type: "json_object" }` where the service expects structured output
 - Each service defines its own system prompt and expected JSON schema in its module
-- Model is configurable via `OPENROUTER_MODEL` env var; default set in `config.py`
+- Model routing uses `OPENROUTER_PRIMARY_MODEL` (default: `openrouter/free`) with
+  `OPENROUTER_FALLBACK_MODELS` as a comma-separated cascade; both set in `config.py`
 
 ---
 
 ## Testing Standards
 
 - Tests live in `tests/unit/` and `tests/integration/`
-- Unit tests mock `ai_client.py` — never make real OpenRouter calls in unit tests
+- Unit tests mock `AIProvider` — never make real API calls in unit tests
 - Integration tests may use a real OpenRouter key (controlled by `INTEGRATION_TEST_API_KEY` env var) but are skipped in CI if not set
 - All tests use `pytest-asyncio` with `asyncio_mode = "auto"` in `pyproject.toml`
 - Target: ≥80% coverage on `app/services/` and `app/core/`

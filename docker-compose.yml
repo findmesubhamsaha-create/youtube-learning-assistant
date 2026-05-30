@@ -6,6 +6,11 @@ services:
       - "8000:8000"
     environment:
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+
+      AI_PROVIDER: ${AI_PROVIDER}
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      GEMINI_MODEL: ${GEMINI_MODEL}
+
       APP_ENV: ${APP_ENV}
       LOG_LEVEL: ${LOG_LEVEL}
     volumes:

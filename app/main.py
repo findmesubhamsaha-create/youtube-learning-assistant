@@ -117,7 +117,8 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         "startup",
         env=settings.app_env,
         log_level=settings.log_level,
-        model=settings.openrouter_model,
+        ai_provider=settings.ai_provider,
+        ai_model=settings.active_model,
         max_transcript_chars=settings.max_transcript_chars,
     )
     yield

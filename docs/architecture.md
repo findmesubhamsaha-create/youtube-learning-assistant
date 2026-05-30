@@ -156,6 +156,144 @@ POST /api/v1/analyze  { "video_url": "https://youtube.com/watch?v=..." }
 
 ---
 
+## Provider Architecture
+
+### Motivation
+
+Binding the service layer directly to a vendor SDK (httpx + OpenRouter, google-genai, etc.)
+makes it expensive to switch providers and impossible to test services in isolation.  The
+provider abstraction decouples services from vendors entirely.
+
+### Abstraction Diagram
+
+```
+app/services/*.py
+      │  depends only on AIProvider (abstract)
+      ▼
+app/core/providers/base.py         ← AIProvider ABC + ChatMessage + response models
+      │
+      ├── GeminiProvider            app/core/providers/gemini_provider.py
+      │     google-genai SDK
+      │
+      └── OpenRouterProvider        app/core/providers/openrouter_provider.py
+            delegates to OpenRouterClient (app/core/ai_client.py)
+            httpx cascade strategy
+```
+
+### Provider Interface (`AIProvider`)
+
+Every provider implements three methods:
+
+| Method | Description | Makes API call? |
+|---|---|---|
+| `health_check()` | Returns provider name, model, environment | No |
+| `verify()` | 1-token probe; returns latency and model | Yes |
+| `generate_completion(messages, *, response_format)` | Full completion | Yes |
+
+All methods return the same Pydantic types regardless of provider.
+
+### Factory
+
+```python
+# app/core/providers/factory.py
+provider = create_provider(settings)   # selects by settings.ai_provider
+async with provider:
+    result = await provider.generate_completion(messages)
+```
+
+`create_provider()` reads `AI_PROVIDER` from settings and instantiates the correct class.
+The caller never imports `GeminiProvider` or `OpenRouterProvider` directly.
+
+### Adding a New Provider
+
+1. Create `app/core/providers/<name>_provider.py`
+2. Implement `class <Name>Provider(AIProvider)`
+3. Add a `case "<name>":` branch in `factory.py`
+4. Add credentials to `config.py` and `.env.example`
+
+No other files need to change.
+
+### Default Provider: Gemini
+
+Gemini 2.5 Flash is the default because:
+- Free tier available with no billing setup
+- No per-model credit system
+- Better rate limits than OpenRouter free tier
+- Google Cloud infrastructure reliability
+
+### OpenRouter as Optional Provider
+
+Set `AI_PROVIDER=openrouter` to use the multi-model cascade.  OpenRouter is retained as
+a fully-functional option for teams with existing credits or when Gemini rate limits are
+a concern.  The cascade strategy (primary → fallback models) is an OpenRouter-specific
+feature; Gemini uses a single model.
+
+---
+
+## Model Selection and Fallback Strategy
+
+### Motivation
+
+OpenRouter's free-tier models have per-model rate limits and occasionally return 402 (payment
+required) for models that require a paid plan.  A fixed model slug breaks the whole pipeline
+when that model is unavailable.  The cascade strategy makes the system self-healing against
+transient model-level failures without any code changes.
+
+### Execution Order
+
+```
+Request arrives at generate_completion() or verify_connectivity()
+      │
+      ▼
+_execute_with_cascade()
+      │
+      ├── [attempt 0] primary_model         ← OPENROUTER_PRIMARY_MODEL
+      │       retryable failure?
+      │       └── advance to attempt 1
+      │
+      ├── [attempt 1] fallback_models[0]    ← OPENROUTER_FALLBACK_MODELS[0]
+      │       retryable failure?
+      │       └── advance to attempt 2
+      │
+      ├── [attempt 2] fallback_models[1]    ...
+      │
+      └── [attempt N] fallback_models[N-1]
+              failure → raise AIClientError (all_models_exhausted=True)
+```
+
+### Retryable vs Non-Retryable Failures
+
+| Error | Code | Retryable | Reason |
+|---|---|---|---|
+| Timeout | `AI_TIMEOUT` | ✓ | Transient; next model may respond |
+| Connection error | `AI_CONNECTION_ERROR` | ✓ | Transient network issue |
+| HTTP 429 | `AI_RATE_LIMIT` | ✓ | This model is throttled; try another |
+| HTTP 500/502/503/504 | `AI_SERVER_ERROR` | ✓ | Provider infrastructure issue |
+| Provider error body (503/429) | `AI_RATE_LIMIT` | ✓ | OpenRouter wraps these in 200 |
+| HTTP 401 | `AI_AUTH_ERROR` | ✗ | Bad API key — same key on next model will also fail |
+| HTTP 403 | `AI_FORBIDDEN` | ✗ | No access — won't change with a different model |
+| HTTP 400 / other 4xx | `AI_REQUEST_ERROR` | ✗ | Bad request — prompt/params are wrong |
+| Response parse failure | `AI_RESPONSE_PARSE_ERROR` | ✗ | Prompt engineering issue, not infrastructure |
+
+### Free-Model Development Mode
+
+Default configuration uses `openrouter/free` as primary (OpenRouter picks the cheapest
+available option) with three `:free` tagged fallbacks.  This ensures zero cost during
+development.  In production, replace `primary_model` with a specific model slug for
+deterministic behaviour.
+
+### Log Events (structured)
+
+| Event | Level | When |
+|---|---|---|
+| `ai_request_start` | INFO | `_execute_with_cascade` begins |
+| `ai_model_selected` | INFO | Each model attempt starts |
+| `ai_fallback_triggered` | WARNING | Retryable error; moving to next model |
+| `ai_request_success` | INFO | A model returned a valid response |
+| `ai_request_failed` | ERROR | Non-retryable error, or all models exhausted |
+
+---
+
 ## Security Considerations
 
 - OpenRouter API key is never exposed to the frontend

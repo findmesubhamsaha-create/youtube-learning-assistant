@@ -106,14 +106,111 @@ structured logging, typed config, a complete exception hierarchy, and a live `/h
 
 ---
 
+## Completed Work (continued)
+
+### 2026-05-30 — Fix: gemini_provider.py AIResponseParseError on verify
+
+- **Root cause:** `max_output_tokens=1` was passed to `gemini-2.5-flash`, a thinking model.
+  The model's internal reasoning phase (thought parts) can exhaust a 1-token budget,
+  leaving zero visible output tokens.  `response.text` filters out `thought=True` parts
+  and returns `None` — causing `AIResponseParseError` even though the HTTP call returned 200.
+  A second bug: `response.text` was accessed outside the try/except, so a `ValueError` raised
+  by the SDK (e.g. `finish_reason=SAFETY`) would propagate as an unhandled 500.
+
+- **Fixes in `gemini_provider.py`:**
+  - `_VERIFY_MAX_TOKENS = 64` — probe uses 64 tokens instead of 1; gives the model enough
+    budget to emit visible output after thinking
+  - `_extract_text(response)` — three-pass extraction:
+      1. `response.text` (SDK, filters thought parts, guarded with try/except for ValueError)
+      2. Manual non-thought part scan (same filter, explicit)
+      3. Any text part (last resort; proves model ran even if all parts are thoughts)
+  - `_response_debug_info(response)` — logs candidate count, finish_reason, part counts
+    without exposing content
+  - `_generate(..., require_content: bool)` — `False` for the probe call (HTTP 200 proves
+    connectivity, content not required); `True` for actual generation
+  - `_extract_text` is now called inside the guarded boundary so ValueError from `response.text`
+    maps to `AIResponseParseError` instead of an unhandled 500
+
+### 2026-05-30 — Provider abstraction layer + Gemini default
+
+- **Trigger:** OpenRouter account-level HTTP 402 blocked all AI calls.
+- **Solution:** Introduced pluggable provider pattern; Gemini becomes the default.
+
+**New package `app/core/providers/`:**
+- `base.py` — `AIProvider` ABC + `ChatMessage`, `AIHealthResponse`, `AIVerifyResult` (shared types)
+- `gemini_provider.py` — `GeminiProvider` using `google-genai` async SDK; maps SDK exceptions to `AIClientError` hierarchy; handles Gemini's `system_instruction` vs role="system" difference
+- `openrouter_provider.py` — `OpenRouterProvider` delegating to existing `OpenRouterClient`; no logic duplication
+- `factory.py` — `create_provider(settings)` returns correct provider via `match settings.ai_provider`
+- `__init__.py` — re-exports public API for clean imports
+
+**Updated files:**
+- `app/core/ai_client.py` — imports `ChatMessage`, `AIVerifyResult` from `base.py`; local `AIHealthResponse` kept as legacy (superseded)
+- `app/config.py` — added `ai_provider`, `gemini_api_key`, `gemini_model`; `openrouter_api_key` now optional; cross-field `model_validator` enforces correct key is set; `active_model` property
+- `app/api/v1/endpoints/ai.py` — both endpoints use `create_provider()` factory
+- `app/main.py` — startup log uses `ai_provider` + `ai_model`
+- `pyproject.toml` — added `google-genai>=1.0`
+- `.env.example` — documented all provider config with comments
+
+**Key design decisions:**
+- `AIProvider` is an async context manager (`async with create_provider(settings) as p`)
+- `aclose()` is a no-op default; `OpenRouterProvider` overrides it to close the httpx client
+- Services must import from `app.core.providers` (the ABC), never from provider modules directly
+- `GeminiProvider._generate()` strips `role="system"` from contents list and passes it as `system_instruction` (required by Gemini's API)
+- Error mapping in `_map_gemini_error()` uses attribute inspection (`getattr(.status_code)`) to avoid hard dependency on specific SDK exception class names
+
+### 2026-05-30 — Fix: openrouter/auto → openrouter/free (HTTP 402)
+
+- **Root cause:** `openrouter/auto` routes to the cheapest *available* model, which can be a
+  paid model when free-tier slots are full. This caused HTTP 402 (Payment Required).
+- **Fix:** Replaced `openrouter/auto` with `openrouter/free` everywhere.
+  `openrouter/free` is a special OpenRouter pseudo-model that routes **exclusively** to
+  `:free`-tagged models. It never touches paid models; no credits are required or consumed.
+- **Does `openrouter/free` require account credits?** No. A free OpenRouter account with
+  API key is sufficient. No billing setup, no credits. Only rate limits apply.
+- **Files changed:** `app/config.py`, `app/main.py` (startup log), `.env.example`,
+  `CLAUDE_CONTEXT.md` (3 occurrences), `docs/architecture.md` (1 occurrence),
+  `docs/deployment.md` (env table + health endpoint URLs corrected)
+- **Verified:** grep confirms no `openrouter/auto`, `anthropic/claude-3-haiku`, or other
+  paid model identifiers remain as defaults in any code or config file
+
+### 2026-05-30 — Phase 3: Free-model routing strategy
+
+- **Root cause of HTTP 402:** Default model was `anthropic/claude-3-haiku` — a paid model.
+- **Fix:** Replaced single `OPENROUTER_MODEL` with a cascade:
+  - `OPENROUTER_PRIMARY_MODEL` (default: `openrouter/auto`) — cheapest available, no cost
+  - `OPENROUTER_FALLBACK_MODELS` (default: 3 `:free` tagged models) — comma-separated list parsed by `field_validator(mode="before")`
+- **`_execute_with_cascade()`** — single method shared by `generate_completion()` and `verify_connectivity()`; advances to next model on retryable failures; raises immediately on auth/request errors
+- **Retryable codes:** `AI_TIMEOUT`, `AI_CONNECTION_ERROR`, `AI_RATE_LIMIT`, `AI_SERVER_ERROR`
+- **Non-retryable codes:** `AI_AUTH_ERROR`, `AI_FORBIDDEN`, `AI_REQUEST_ERROR`, `AI_RESPONSE_PARSE_ERROR`
+- **`_parse_response` improvements:** 403 → `AIAuthError`; 500/502/503/504 → `AI_SERVER_ERROR`; 400/other 4xx → `AI_REQUEST_ERROR`; OpenRouter 200-with-error-body handling added
+- **`GET /api/v1/ai/health`** — refactored to config-only check (zero API cost, always fast)
+- **`GET /api/v1/ai/verify`** — new endpoint; real 1-token probe through cascade; returns winning model + latency
+- **Startup log** — now emits `primary_model` and `fallback_count` instead of `model`
+- **Docs updated:** `CLAUDE_CONTEXT.md` (env var table, retry policy), `docs/architecture.md` (new Model Selection section)
+
+### 2026-05-30 — Phase 3: OpenRouter Integration
+
+- [x] **`app/core/ai_client.py`** — `OpenRouterClient` (async context manager over `httpx.AsyncClient`):
+  - `ChatMessage(BaseModel)` — typed role/content for all prompt construction
+  - `AIHealthResult(BaseModel)` — typed health probe response
+  - `health_check()` — minimal 1-token probe; verifies auth + model access; returns latency_ms
+  - `generate_completion(messages, *, model, response_format, max_retries)` — full chat completions call
+  - `_post_with_retry()` — exponential backoff (1 s, 2 s, 4 s) on `AIRateLimitError`, max 3 retries
+  - `_post()` — single HTTP attempt; raises `AIClientError` on timeout/connection error
+  - `_parse_response()` — maps 401→`AIAuthError`, 429→`AIRateLimitError`, 4xx/5xx→`AIClientError`,
+    parse failure→`AIResponseParseError`
+  - All errors propagate to the FastAPI exception handlers defined in `main.py`
+- [x] **`app/api/v1/endpoints/ai.py`** — `GET /api/v1/ai/health`; creates a short-lived client
+  per request; returns `AIHealthResult` JSON
+- [x] **`app/api/v1/router.py`** — `ai.router` registered under `/api/v1`
+
 ## Next Steps (Phase 2 Completion → then Phase 3)
 
-**Remaining Phase 2 items:**
+**Remaining Phase 2 item:**
 
-5. **`app/core/ai_client.py`** — async httpx OpenRouter wrapper; retry on `AIRateLimitError`
 6. **`app/core/transcript.py`** — `youtube-transcript-api` wrapper; normalizes errors to hierarchy
 
-**Then Phase 3 — Analysis Services (6 service classes)**
+**Phase 3 (OpenRouter integration) is COMPLETE — see below.**
 
 ---
 
@@ -147,6 +244,18 @@ structured logging, typed config, a complete exception hierarchy, and a live `/h
 | 2026-05-30 | `_http_status()` uses isinstance chain | MRO-aware; more specific subclasses checked first; mypy-friendly |
 | 2026-05-30 | Docs disabled in production | Avoids exposing API shape; toggle via `APP_ENV` |
 | 2026-05-30 | structlog `ProcessorFormatter` bridging | Ensures third-party stdlib loggers (uvicorn, httpx) render identically |
+| 2026-05-30 | `OpenRouterClient` as async context manager | Guarantees `httpx.AsyncClient.aclose()` is called; prevents connection leaks |
+| 2026-05-30 | Exponential backoff only on `AIRateLimitError` | Other errors (auth, parse, connection) are not retryable; fail fast for them |
+| 2026-05-30 | `max_tokens=1` in health probe | Minimises cost of the connectivity check; we only care about the HTTP status |
+| 2026-05-30 | `_parse_response` as `@staticmethod` | No instance state needed; makes testability obvious |
+| 2026-05-30 | `openrouter/free` as default primary | Routes exclusively to `:free`-tagged models; zero cost, no credits required |
+| 2026-05-30 | `AIProvider` abstract base class | All services depend on the interface, not the vendor; enables provider swap with zero service changes |
+| 2026-05-30 | Gemini as default provider | Free tier, no billing setup, better rate limits than OpenRouter free tier |
+| 2026-05-30 | `OpenRouterProvider` wraps `OpenRouterClient` | Preserves full cascade logic without duplication; delegation over inheritance |
+| 2026-05-30 | `model_validator` for credentials | Can't conditionally require fields in pydantic; cross-field validator enforces the right key is set for the active provider |
+| 2026-05-30 | Cascade shared via `_execute_with_cascade()` | Single implementation used by both `generate_completion` and `verify_connectivity` — no duplicated logic |
+| 2026-05-30 | `/ai/health` is config-only, `/ai/verify` makes real call | Separate cost profile: health usable in uptime monitoring; verify is opt-in |
+| 2026-05-30 | 403 mapped to `AIAuthError` (non-retryable) | API key has no access to model — same key will fail on every model in the cascade |
 
 ---
 

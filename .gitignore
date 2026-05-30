@@ -2,20 +2,31 @@
 __pycache__/
 *.pyc
 *.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+.eggs/
 
 # Virtual Environment
 .venv/
 venv/
 
-# Environment
+# Environment — NEVER commit secrets
 .env
 
 # IDE
 .vscode/
 .idea/
 
-# Testing
+# Testing & Coverage
 .pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+
+# Ruff
+.ruff_cache/
 
 # OS
 .DS_Store

@@ -2,9 +2,18 @@ services:
   app:
     build: .
     container_name: youtube-learning-assistant
-
+    ports:
+      - "8000:8000"
+    environment:
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+      APP_ENV: ${APP_ENV}
+      LOG_LEVEL: ${LOG_LEVEL}
     volumes:
-      - .:/app
-
-    stdin_open: true
-    tty: true
+      - ./app:/app/app  # hot-reload in dev; remove in production
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped

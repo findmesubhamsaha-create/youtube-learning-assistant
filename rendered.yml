@@ -1,0 +1,33 @@
+name: youtube-learning-assistant
+services:
+  app:
+    build:
+      context: /mnt/d/AI-Projects/youtube-learning-assistant
+      dockerfile: Dockerfile
+    container_name: youtube-learning-assistant
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health')
+      timeout: 5s
+      interval: 30s
+      retries: 3
+      start_period: 10s
+    networks:
+      default: null
+    ports:
+      - mode: ingress
+        target: 8000
+        published: "8000"
+        protocol: tcp
+    restart: unless-stopped
+    volumes:
+      - type: bind
+        source: /mnt/d/AI-Projects/youtube-learning-assistant/app
+        target: /app/app
+        bind: {}
+networks:
+  default:
+    name: youtube-learning-assistant_default

@@ -108,6 +108,303 @@ structured logging, typed config, a complete exception hierarchy, and a live `/h
 
 ## Completed Work (continued)
 
+### 2026-05-30 — Fix: database write permission denied (appuser / root:root /app)
+
+- **Root cause:** Container runs as `appuser`; `/app` is `root:root drwxr-xr-x`.
+  Default path `learning_packages.db` resolved to `/app/learning_packages.db` — no write
+  permission for `appuser`. SQLite surfaces this as `OperationalError` after the
+  `mkdir` path (the parent `/app` exists, so mkdir was a no-op and the write check
+  was the first real failure).
+
+- **Fix 1 — Default path** (`config.py`): changed to `/tmp/learning_packages.db`.
+  `/tmp` is always writable by all users; no Dockerfile changes required for the default.
+
+- **Fix 2 — Fail-fast writable check** (`repository.py` `ensure_table()`):
+  - `mkdir` is now wrapped in `try/except PermissionError` → `ConfigurationError`
+  - `os.access(parent, os.W_OK)` check after mkdir → `ConfigurationError` with
+    an actionable message (`Set DATABASE_PATH=/tmp/...`) if the directory is not writable
+  - `db_path_resolved` log now includes `parent_writable=True/False`
+
+- **Fix 3 — Persistent alternative** (`Dockerfile`): `/app/data` is created and
+  `chown`-ed to `appuser` before the `USER appuser` switch.
+  Set `DATABASE_PATH=/app/data/learning_packages.db` + mount a volume at `/app/data`
+  for data that survives container restarts.
+
+- **Startup log sequence (clean container, default path):**
+  ```
+  db_path_resolved   path="/tmp/learning_packages.db"  parent_writable=true
+  startup            database_path="/tmp/learning_packages.db"  ...
+  ```
+
+### 2026-05-30 — Phase 9: Frontend UI
+
+**Tech stack:** Next.js 15, React 19, TypeScript, TailwindCSS v3, shadcn/ui (Radix UI), Lucide icons
+
+**Location:** `frontend/` subdirectory (separate from the FastAPI backend)
+
+**Directory structure:**
+```
+frontend/
+├── src/
+│   ├── app/           (layout.tsx, page.tsx, globals.css)
+│   ├── components/
+│   │   ├── ui/        (shadcn/ui: button, card, input, badge, alert, separator, collapsible)
+│   │   └── (feature:  Header, UrlInput, AnalysisCard, LearningPackageCard,
+│   │                   FlashcardsCard, QuizCard, ExportButtons, ErrorCard)
+│   └── lib/           (types.ts, api.ts, utils.ts)
+├── package.json
+├── tailwind.config.ts
+├── components.json
+└── .env.local.example
+```
+
+**Key design decisions:**
+- Single-page app: one page component, all state in useState hooks
+- Two-step workflow: Analyze → Generate (Generate button disabled until Analyze succeeds)
+- Export buttons open backend URLs in new tab — Content-Disposition header triggers download
+- Error mapping: ApiError codes → user-friendly messages with optional retry callback
+- Dark mode: globals.css CSS variables for both light and dark themes
+- API client: typed fetch wrapper in api.ts; all backend URLs read from NEXT_PUBLIC_API_URL
+
+**Environment variable:**
+  NEXT_PUBLIC_API_URL=http://localhost:8000  (default if not set)
+
+**To run:**
+  cd frontend && npm install && npm run dev
+  Frontend: http://localhost:3000
+
+### 2026-05-30 — Phase 9 addendum: Docker frontend
+
+**Startup:** `docker compose up -d --build` — starts both backend (port 8000) and frontend (port 3000). No host-side npm install needed.
+
+**`frontend/Dockerfile`:** `node:20-alpine`, installs deps via `npm install` inside container, runs `npm run dev`. Source bind-mounted for hot reload; `node_modules` kept in a named volume so the bind mount doesn't shadow them.
+
+**`docker-compose.yml`** frontend service:
+- `BACKEND_URL=http://app:8000` — server-side only, used by Next.js rewrites
+- `WATCHPACK_POLLING=true` — polling-based file watching (required for bind mounts on Windows/WSL)
+- Named volume `frontend_node_modules` — ensures container's `node_modules` survive the bind mount
+
+**Next.js rewrite proxy** (`next.config.ts`):
+- `/api/:path*` → `${BACKEND_URL}/api/:path*`
+- Browser calls `localhost:3000/api/*` → Next.js server forwards to `http://app:8000/api/*`
+- `BACKEND_URL` is never exposed to the browser (no NEXT_PUBLIC prefix)
+- Why not `NEXT_PUBLIC_API_URL=http://app:8000`: NEXT_PUBLIC vars are baked at build time into the client bundle; the browser cannot resolve `http://app:8000` (Docker-internal hostname)
+
+**`api.ts`** `BASE_URL` changed to `""` (empty = relative URLs) so all calls go through the rewrite proxy.
+
+**`README.md`** written with single-command startup, endpoint table, and env var reference.
+
+### 2026-05-30 — Phase 8: Export Engine
+
+**Goal:** Allow users to download stored learning packages as Markdown or JSON files.
+
+**New files:**
+- `app/services/export.py` — `ExportService` with two pure static methods:
+  - `to_markdown(record)` — renders full learning package with title block, executive
+    summary, key takeaways, study notes, flashcards (Q+A), and quiz (options + callout)
+  - `to_json(record)` — serialises the full `StoredLearningRecord` via
+    `model_dump_json(indent=2)` including analysis, package, and metadata
+- `app/api/v1/endpoints/export.py` — two endpoints:
+  - `GET /api/v1/export/markdown/{video_id}` — returns `text/markdown` with
+    `Content-Disposition: attachment; filename="{video_id}.md"`
+  - `GET /api/v1/export/json/{video_id}` — returns `application/json` with
+    `Content-Disposition: attachment; filename="{video_id}.json"`
+  Both use `_get_record_or_404()` helper → `VideoNotFound` (404) if not in DB
+- `tests/unit/services/test_export.py` — 36 synchronous unit tests across two classes
+
+**Modified:**
+- `app/api/v1/router.py` — `export.router` registered
+
+**Key decisions:**
+- `ExportService` is pure static functions: no I/O, no async, no deps to mock
+- 404 handling uses the existing `VideoNotFound(TranscriptError)` exception which maps
+  to 404 via `_http_status()` in `main.py` — no new exception needed
+- Content-Disposition `attachment` header triggers browser download for both formats
+- JSON export is the full `StoredLearningRecord` (includes analysis + metadata) rather
+  than just `LearningPackage` — more useful as a backup/archive format
+- OpenAPI documented via `response_class=Response` + `responses=` parameter on each
+  route, including content type and Content-Disposition header description
+
+### 2026-05-30 — Fix: sqlite3.OperationalError unable to open database file
+
+- **Root cause:** SQLite cannot create missing parent directories. If `DATABASE_PATH`
+  is set to a path whose parent doesn't exist (e.g. `/data/learning_packages.db` in a
+  fresh container), `aiosqlite.connect()` raises `OperationalError` before any SQL runs.
+- **Fix in `ensure_table()`:**
+  1. `pathlib.Path(self._db_path).resolve()` — convert to absolute path
+  2. `db_path.parent.mkdir(parents=True, exist_ok=True)` — create parent dirs idempotently
+  3. Update `self._db_path` to the resolved absolute path so all subsequent connections
+     use the canonical form
+  4. Log `db_path_resolved` (INFO) immediately after, showing the absolute path
+- **`db_path` property added** so `main.py` lifespan can log the resolved path in the
+  `startup` event (not the raw config string which may be relative).
+
+### 2026-05-30 — Phase 7: Persistence Layer
+
+**Goal:** Avoid redundant AI calls by persisting generated learning packages to SQLite.
+
+**New files:**
+- `app/db/__init__.py` — re-exports public API
+- `app/db/models.py` — `StoredLearningRecord(BaseModel)`: video_id, title, transcript_hash, analysis_result, learning_package, created_at
+- `app/db/repository.py` — `LearningPackageRepository` (aiosqlite, open-per-op pattern); `RepositoryMetrics(dataclass)`; `get_repository()` singleton factory
+- `app/api/v1/endpoints/learning.py` — `GET /api/v1/learning/{video_id}` — returns `StoredLearningRecord` or 404 via `VideoNotFound`
+- `tests/unit/test_repository.py` — 21 unit tests using `tmp_path` (real aiosqlite, no mocks)
+
+**Modified:**
+- `app/api/v1/endpoints/learn.py` — DB check before AI; save after generation; video_id extracted first so DB is queried before any I/O
+- `app/api/v1/router.py` — `learning.router` registered
+- `app/main.py` — `await get_repository(settings).ensure_table()` in lifespan + `database_path` logged at startup
+- `app/config.py` — `database_path: str = "learning_packages.db"`
+- `.env.example` — `DATABASE_PATH` documented
+- `pyproject.toml` — `aiosqlite>=0.20` added
+
+**Key decisions:**
+- DB lookup happens BEFORE fetching transcript — if the record exists, neither YouTube nor Gemini is called
+- `aiosqlite` (not `asyncio.to_thread(sqlite3)`) — cleaner async API, single extra dependency
+- One connection per operation — safe for asyncio; avoids shared connection state
+- JSON columns (`analysis_json`, `package_json`) via `model_dump_json()`/`model_validate_json()` — no extra columns per field; schema-flexible without migrations during development
+- `transcript_hash` stored for future cache invalidation; not used for cache lookup in Phase 7
+- `StoredLearningRecord` is both the DB model and the GET endpoint response model — no redundant model
+- Tests use real SQLite (via `tmp_path`) — no mocking of aiosqlite; catches actual serialisation bugs
+
+### 2026-05-30 — Phase 6: Learning Material Generation
+
+**Goal:** Transform analysed transcript content into all five learning assets in a single endpoint.
+
+**New files:**
+- `app/services/learning_generator.py` — `LearningMaterialService(provider)`:
+  `generate(transcript_text, video_id, analysis)` → calls provider once with `json_object`
+  format, validates via `_AILearningResponse` internal model, injects `video_id`
+- `app/api/v1/endpoints/learn.py` — `POST /api/v1/learn`; two sequential AI calls in one
+  `async with create_provider` block: content analysis → learning generation
+- `tests/unit/services/test_learning_generator.py` — 19 unit tests across 3 classes
+
+**Modified:**
+- `app/models/responses.py` — Added `Flashcard`, `QuizQuestion`, `LearningPackage`
+- `app/services/prompts.py` — Added `build_learning_messages(transcript, video_id, analysis)`;
+  imports `ContentAnalysisResult` for type-safe analysis context injection
+- `app/api/v1/router.py` — `learn.router` registered
+
+**Key decisions:**
+- `ContentAnalysisResult` is a required parameter to `generate()` — not optional, not cached.
+  The caller (endpoint) always runs content analysis first and passes the result.
+  This ensures the learning prompt is calibrated to the correct difficulty and subject.
+- Both AI calls share a single `async with create_provider()` context — one connection, two calls.
+- `_AILearningResponse` internal model pattern (no `video_id`) mirrors Phase 5 exactly.
+- `Flashcard` and `QuizQuestion` are nested Pydantic models; if the AI omits a required field
+  (e.g. `answer` in Flashcard), Pydantic raises `ValidationError` → `AIResponseParseError`.
+- `study_notes` is `list[str]` — flat bullet points. Hierarchical notes can be a future refactor.
+
+### 2026-05-30 — Phase 5: Content Intelligence
+
+**Goal:** Analyse a transcript and produce structured metadata before any learning material generation.
+
+**New files:**
+- `app/models/requests.py` — `AnalysisRequest(youtube_url: str)`
+- `app/models/responses.py` — `SafetyFlags`, `ContentAnalysisResult` (full output schema)
+- `app/services/prompts.py` — `build_content_analysis_messages()` — templates isolated from logic; `CONTENT_CATEGORIES` constant
+- `app/services/content_analyzer.py` — `ContentAnalysisService(provider: AIProvider)`; `analyze(text, video_id)` → calls provider with `response_format=json_object`, parses via `_AIAnalysisResponse` internal model, injects `video_id`
+- `app/api/v1/endpoints/analyze.py` — `POST /api/v1/analyze`; uses `get_transcript_service` singleton (cache) + `create_provider` factory
+- `tests/unit/services/test_content_analyzer.py` — 17 unit tests across 3 classes: success path, provider contract, error handling
+
+**Updated:**
+- `app/api/v1/router.py` — `analyze.router` registered
+
+**Key decisions:**
+- `video_id` is injected by the service after AI parsing — the AI never generates it
+- `_AIAnalysisResponse` is an internal Pydantic model (no `video_id`) that serves as the parse target before constructing `ContentAnalysisResult`
+- `difficulty` is `Literal["beginner", "intermediate", "advanced"]` — Pydantic rejects any other value and raises `AIResponseParseError`
+- Prompt templates are in `prompts.py`, not in service classes — enables A/B testing and independent review
+- `AIClientError` propagates untouched; only JSON/schema failures become `AIResponseParseError`
+
+### 2026-05-30 — Phase 4 addendum: Transcript caching
+
+**New: `app/core/cache.py`**
+- `InMemoryTTLCache[T](Generic[T])` — get/set/evict_expired/clear; `stats` property returns `CacheStats`
+- TTL ≤ 0: `get()` always returns None, `set()` is a no-op (clean "disabled" state)
+- Logging: `cache_hit/miss/expired/set` at DEBUG; business-level events logged in the service
+- Designed to be swap-friendly: same interface for a future Redis backend
+
+**Modified: `app/core/transcript.py`**
+- `TranscriptCacheStatsResponse(BaseModel)` — wraps `CacheStats` for both caches
+- `_service_instance` module-level singleton; `get_transcript_service(settings)` factory
+- `TranscriptService.__init__` creates `_result_cache` and `_metadata_cache` instances from `transcript_cache_ttl_seconds`
+- `get_transcript()` and `get_transcript_metadata()` check cache first; store on miss
+- `get_cache_stats()` method returns live stats
+
+**Modified: `app/api/v1/endpoints/transcript.py`**
+- `/test` endpoint now uses `get_transcript_service(settings)` (singleton)
+- New `GET /api/v1/transcript/cache-stats` endpoint
+
+**Modified: `app/config.py`** — `transcript_cache_ttl_seconds: int = 3600` (default 1 hour; set 0 to disable)
+
+**Modified: `tests/unit/test_transcript.py`**
+- `_reset_transcript_service` autouse fixture resets `_service_instance = None` before each test
+- `settings` fixture sets `transcript_cache_ttl_seconds = 0` (disables caching for all existing tests)
+- `TestTranscriptCaching` (8 tests): second-call cache hit, no-cache with TTL=0, hit/miss counts, metadata caching, zero stats before use
+
+### 2026-05-30 — Fix: YouTubeTranscriptApi must be instantiated (instance methods)
+
+- **Root cause:** `list(self, video_id)` and `fetch(self, video_id, ...)` are **instance methods**
+  in v1.2.4.  Calling `YouTubeTranscriptApi.list(video_id)` passes `video_id` as `self` and
+  raises `TypeError: list() missing required argument`.
+- **Fix:** Both sync helpers now instantiate the API before calling:
+  ```python
+  ytt_api = YouTubeTranscriptApi()
+  available = list(ytt_api.list(video_id))
+  fetched = ytt_api.fetch(video_id, languages=[...])
+  ```
+- **Regression tests added** (`test_api_is_instantiated_for_fetch`,
+  `test_api_is_instantiated_for_metadata`): patch the entire `YouTubeTranscriptApi` class,
+  assert `mock_class.assert_called_once_with()` (constructor called) AND
+  `mock_instance.list.assert_called_once_with(video_id)` (instance used).  If code reverts
+  to class-method calls both assertions fail.
+
+### 2026-05-30 — Fix: youtube-transcript-api 1.x API compatibility
+
+- **Root cause:** `_fetch_transcript_sync` and `_fetch_metadata_sync` used the v0.x API
+  (`list_transcripts()`, `find_transcript()`, `transcript.fetch()`) which was removed in v1.0.
+  Installed version is 1.2.4.
+
+- **v0.x → v1.x migration:**
+  | Old (removed) | New (v1.x) |
+  |---|---|
+  | `YouTubeTranscriptApi.list_transcripts(id)` | `YouTubeTranscriptApi.list(id)` |
+  | `transcript_list.find_transcript([...])` | iterate `list()` result, select by language_code |
+  | `transcript.fetch()` → `list[dict]` | `YouTubeTranscriptApi.fetch(id, languages=[...])` → iterable of snippet objects |
+  | `entry["text"]` | `snippet.text` (attribute access) |
+  | language from `transcript.*` | language from `fetched.*` |
+
+- **No interface changes:** `_fetch_transcript_sync` still returns `tuple[list[dict], str, str, bool]`;
+  `TranscriptService` is unchanged.
+
+- **Added `TestYouTubeTranscriptApiV1xCompatibility`** (7 tests) that patch
+  `youtube_transcript_api.YouTubeTranscriptApi.list/fetch` directly to assert the correct
+  v1.x signatures are used.
+
+### 2026-05-30 — Phase 4: Transcript Extraction
+
+- **New: `app/core/transcript.py`** — `TranscriptService` with three async methods:
+  - `extract_video_id(url)` — URL parser supporting watch, short (youtu.be), embed, mobile, raw ID; rejects non-YouTube or malformed strings with `InvalidYouTubeUrl`
+  - `get_transcript(video_id)` — wraps `_fetch_transcript_sync` via `asyncio.to_thread()`; joins segments, applies `max_transcript_chars` cap, sets `is_truncated`; returns `TranscriptResult`
+  - `get_transcript_metadata(video_id)` — wraps `_fetch_metadata_sync`; returns `TranscriptMetadata` with available languages
+  - Sync helpers are module-level so tests patch them without touching `asyncio.to_thread`
+  - Exception mapping: `TranscriptsDisabled→403`, `VideoUnavailable→404`, `NoTranscriptFound→404`, URL failure→422
+
+- **New exception: `InvalidYouTubeUrl(TranscriptError)`** added to `app/exceptions.py` — maps to 422 via the existing `TranscriptError` catch-all in `_http_status`
+
+- **New: `app/api/v1/endpoints/transcript.py`** — `GET /api/v1/transcript/test?youtube_url=...`; returns `TranscriptTestResponse(video_id, language, transcript_length, preview)`; no AI calls
+
+- **Updated: `app/api/v1/router.py`** — transcript router registered
+
+- **New: `tests/unit/test_transcript.py`** — 26 unit tests across four classes:
+  - `TestParseVideoId` — 12 tests covering all URL formats and failure cases
+  - `TestExtractVideoId` — async wrapper tests
+  - `TestGetTranscript` — 11 tests: success, text joining, truncation, segment count, all exception types
+  - `TestGetTranscriptMetadata` — 4 tests: success + all exception types
+
+- **Key architectural decision:** Transcript extraction is completely independent of the AI provider layer. `TranscriptService` has zero imports from `app.core.providers`. This allows it to be tested, debugged, and cached independently.
+
 ### 2026-05-30 — Fix: gemini_provider.py AIResponseParseError on verify
 
 - **Root cause:** `max_output_tokens=1` was passed to `gemini-2.5-flash`, a thinking model.
@@ -253,6 +550,9 @@ structured logging, typed config, a complete exception hierarchy, and a live `/h
 | 2026-05-30 | Gemini as default provider | Free tier, no billing setup, better rate limits than OpenRouter free tier |
 | 2026-05-30 | `OpenRouterProvider` wraps `OpenRouterClient` | Preserves full cascade logic without duplication; delegation over inheritance |
 | 2026-05-30 | `model_validator` for credentials | Can't conditionally require fields in pydantic; cross-field validator enforces the right key is set for the active provider |
+| 2026-05-30 | Transcript extraction independent of AI | Zero coupling between `TranscriptService` and provider layer; testable without API keys |
+| 2026-05-30 | Module-level sync helpers for transcript | `_fetch_transcript_sync` / `_fetch_metadata_sync` are module-level, not methods — tests patch them directly without mocking `asyncio.to_thread` |
+| 2026-05-30 | Deferred import of `youtube-transcript-api` | Imported inside sync helpers so the library is never loaded in tests that patch the helper |
 | 2026-05-30 | Cascade shared via `_execute_with_cascade()` | Single implementation used by both `generate_completion` and `verify_connectivity` — no duplicated logic |
 | 2026-05-30 | `/ai/health` is config-only, `/ai/verify` makes real call | Separate cost profile: health usable in uptime monitoring; verify is opt-in |
 | 2026-05-30 | 403 mapped to `AIAuthError` (non-retryable) | API key has no access to model — same key will fail on every model in the cascade |

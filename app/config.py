@@ -38,6 +38,16 @@ class Settings(BaseSettings):
     max_transcript_chars: int = 50_000
     request_timeout_seconds: int = 60
 
+    # ── Transcript cache ───────────────────────────────────────────────────────
+    # TTL in seconds. Set to 0 to disable caching entirely.
+    transcript_cache_ttl_seconds: int = 3600
+
+    # ── Database ───────────────────────────────────────────────────────────────
+    # /tmp is writable by all users and requires no Dockerfile changes.
+    # For persistent storage across container restarts use /app/data/learning_packages.db
+    # (see Dockerfile — /app/data is created with appuser ownership).
+    database_path: str = "/tmp/learning_packages.db"
+
     # ── Validators ─────────────────────────────────────────────────────────────
 
     @field_validator("openrouter_fallback_models", mode="before")

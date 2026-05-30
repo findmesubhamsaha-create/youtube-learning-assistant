@@ -123,13 +123,13 @@ Request
   │  Calls transcript client, then dispatches to each service in order
   ▼
 [Service Layer]              app/services/
-  │  Each service is a standalone class with a single async method
-  │  Each service receives the transcript and calls the AI client
+  │  Each service is a standalone class; receives transcript + AIProvider
+  │  ContentAnalysisService (Phase 5) is the first live service
   ▼
 [Core / Infrastructure]      app/core/
      providers/    — AIProvider ABC + GeminiProvider + OpenRouterProvider + factory
      ai_client.py  — OpenRouter httpx implementation (used by OpenRouterProvider)
-     transcript.py — YouTube transcript extraction
+     transcript.py — TranscriptService (URL parsing, fetch, truncation, error mapping)
 ```
 
 ### Analysis Pipeline (Sequential)

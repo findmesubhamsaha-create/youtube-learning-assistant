@@ -31,3 +31,15 @@ htmlcov/
 # OS
 .DS_Store
 Thumbs.db
+
+# Frontend
+frontend/.env.local
+frontend/.next/
+frontend/node_modules/
+
+# Database
+*.db
+data/
+
+# Logs
+*.log

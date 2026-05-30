@@ -41,6 +41,10 @@ class VideoNotFound(TranscriptError):
     """The URL does not resolve to a valid YouTube video."""
 
 
+class InvalidYouTubeUrl(TranscriptError):
+    """The string cannot be parsed as a YouTube URL or raw video ID."""
+
+
 # ── AI Client ──────────────────────────────────────────────────────────────────
 
 

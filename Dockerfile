@@ -8,7 +8,13 @@ COPY app/ ./app/
 RUN pip install --upgrade pip \
  && pip install --no-cache-dir .
 
-RUN adduser --disabled-password --gecos "" appuser
+# Create appuser and a persistent data directory owned by that user.
+# /tmp is the default DATABASE_PATH and is always writable, but data is lost
+# on container restart.  Mount a volume at /app/data and set
+# DATABASE_PATH=/app/data/learning_packages.db for persistence.
+RUN adduser --disabled-password --gecos "" appuser \
+ && mkdir -p /app/data \
+ && chown appuser:appuser /app/data
 USER appuser
 
 EXPOSE 8000

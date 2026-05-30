@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.v1.router import router as v1_router
 from app.config import get_settings
+from app.db.repository import get_repository
 from app.exceptions import (
     AIClientError,
     AIRateLimitError,
@@ -113,6 +114,10 @@ def _register_routers(app: FastAPI) -> None:
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     settings = get_settings()
     log = structlog.get_logger(__name__)
+
+    repo = get_repository(settings)
+    await repo.ensure_table()  # logs db_path_resolved; creates parent dir if needed
+
     log.info(
         "startup",
         env=settings.app_env,
@@ -120,6 +125,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         ai_provider=settings.ai_provider,
         ai_model=settings.active_model,
         max_transcript_chars=settings.max_transcript_chars,
+        database_path=repo.db_path,  # resolved absolute path after ensure_table()
     )
     yield
     log.info("shutdown")

@@ -1,0 +1,10 @@
+services:
+  app:
+    build: .
+    container_name: youtube-learning-assistant
+
+    volumes:
+      - .:/app
+
+    stdin_open: true
+    tty: true
